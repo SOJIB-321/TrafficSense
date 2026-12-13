@@ -1,0 +1,132 @@
+﻿import os
+from flask import Flask, render_template_string, send_from_directory
+import db
+
+app = Flask(__name__)
+EVIDENCE_DIR = "evidence"
+
+PAGE = """
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="10">
+<title>TrafficSense Dashboard</title>
+<style>
+  body { font-family: Segoe UI, Arial, sans-serif; margin: 0; background: #f3f5f8; color: #1d2733; }
+  header { background: #12263f; color: #fff; padding: 16px 24px; }
+  header h1 { margin: 0; font-size: 22px; }
+  header small { opacity: .7; }
+  main { padding: 20px 24px; }
+  .cards { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+  .card { background: #fff; border-radius: 8px; padding: 16px 20px; min-width: 190px;
+          box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+  .card .num { font-size: 30px; font-weight: 700; }
+  .card .lbl { color: #667; font-size: 13px; }
+  .panel { background: #fff; border-radius: 8px; padding: 16px 20px; margin-bottom: 20px;
+           box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+  .bar-row { display: flex; align-items: center; margin: 6px 0; }
+  .bar-name { width: 140px; font-size: 14px; }
+  .bar { background: #2b7de9; height: 18px; border-radius: 3px; }
+  .bar-val { margin-left: 8px; font-size: 14px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e3e7ec; vertical-align: middle; }
+  th { background: #f0f3f7; }
+  img.thumb { height: 56px; border-radius: 4px; border: 1px solid #ccd; }
+  .tag { padding: 2px 8px; border-radius: 10px; color: #fff; font-size: 12px; }
+  .SPEED { background: #d9534f; } .HELMET { background: #f0ad4e; } .WRONGWAY { background: #6f42c1; }
+  .err { background: #fdecea; color: #a12622; padding: 12px 16px; border-radius: 6px; margin-bottom: 16px; }
+</style>
+</head>
+<body>
+<header><h1>TrafficSense - Violation Dashboard</h1><small>Auto-refreshes every 10 seconds</small></header>
+<main>
+{% if error %}<div class="err"><b>Database problem:</b> {{ error }}</div>{% endif %}
+
+<div class="cards">
+  <div class="card"><div class="num">{{ total }}</div><div class="lbl">Total violations</div></div>
+  <div class="card"><div class="num">{{ fines_count }}</div><div class="lbl">Fines issued</div></div>
+  <div class="card"><div class="num">{{ fines_total }}</div><div class="lbl">Total fines (BDT)</div></div>
+</div>
+
+<div class="panel">
+  <h3 style="margin-top:0">Violations by type</h3>
+  {% for name, c in by_type %}
+    <div class="bar-row">
+      <div class="bar-name">{{ name }}</div>
+      <div class="bar" style="width: {{ (c / max_type * 300)|int if max_type else 0 }}px"></div>
+      <div class="bar-val">{{ c }}</div>
+    </div>
+  {% else %}<p>No violations recorded yet.</p>{% endfor %}
+</div>
+
+<div class="panel">
+  <h3 style="margin-top:0">Latest violations</h3>
+  <table>
+    <tr><th>ID</th><th>Time</th><th>Type</th><th>Speed / Limit</th><th>Plate</th><th>Fine</th><th>Evidence</th><th>Plate crop</th></tr>
+    {% for r in rows %}
+    <tr>
+      <td>{{ r.id }}</td>
+      <td>{{ r.detected_at }}</td>
+      <td><span class="tag {{ r.violation_type }}">{{ r.violation_type }}</span></td>
+      <td>{% if r.speed_kmh %}{{ r.speed_kmh }} / {{ r.speed_limit }} km/h{% else %}-{% endif %}</td>
+      <td>{{ r.plate_number or "not read" }}</td>
+      <td>{% if r.amount %}{{ r.amount }} {{ r.status or "" }}{% else %}-{% endif %}</td>
+      <td>{% if r.frame_file %}<a href="/evidence/{{ r.frame_file }}" target="_blank"><img class="thumb" src="/evidence/{{ r.frame_file }}"></a>{% endif %}</td>
+      <td>{% if r.crop_file %}<a href="/evidence/{{ r.crop_file }}" target="_blank"><img class="thumb" src="/evidence/{{ r.crop_file }}"></a>{% endif %}</td>
+    </tr>
+    {% else %}<tr><td colspan="8">Nothing here yet. Run speed_enforcement.py to generate violations.</td></tr>{% endfor %}
+  </table>
+</div>
+</main>
+</body>
+</html>
+"""
+
+
+def base(path):
+    return os.path.basename(path.replace("\\", "/")) if path else None
+
+
+@app.route("/")
+def index():
+    ctx = dict(error=None, total=0, fines_count=0, fines_total=0, by_type=[], max_type=0, rows=[])
+    try:
+        conn = db.get_connection()
+        cur = conn.cursor(dictionary=True)
+
+        cur.execute("SELECT COUNT(*) AS c FROM violations")
+        ctx["total"] = cur.fetchone()["c"]
+
+        cur.execute("SELECT violation_type, COUNT(*) AS c FROM violations GROUP BY violation_type")
+        ctx["by_type"] = [(r["violation_type"], r["c"]) for r in cur.fetchall()]
+        ctx["max_type"] = max([c for _, c in ctx["by_type"]], default=0)
+
+        cur.execute("SELECT COUNT(*) AS c, COALESCE(SUM(amount), 0) AS s FROM fines")
+        f = cur.fetchone()
+        ctx["fines_count"], ctx["fines_total"] = f["c"], f["s"]
+
+        cur.execute(
+            "SELECT v.id, v.violation_type, v.speed_kmh, v.speed_limit, v.plate_number, "
+            "v.frame_path, v.plate_crop_path, v.detected_at, f.amount, f.status "
+            "FROM violations v LEFT JOIN fines f ON f.violation_id = v.id "
+            "ORDER BY v.id DESC LIMIT 50")
+        rows = cur.fetchall()
+        for r in rows:
+            r["frame_file"] = base(r["frame_path"])
+            r["crop_file"] = base(r["plate_crop_path"])
+        ctx["rows"] = rows
+        cur.close()
+        conn.close()
+    except Exception as e:
+        ctx["error"] = str(e)
+    return render_template_string(PAGE, **ctx)
+
+
+@app.route("/evidence/<path:filename>")
+def evidence(filename):
+    return send_from_directory(EVIDENCE_DIR, filename)
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=False)

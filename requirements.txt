@@ -1,0 +1,6 @@
+﻿ultralytics
+opencv-python
+easyocr
+flask
+mysql-connector-python
+numpy
